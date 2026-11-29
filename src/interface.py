@@ -2,8 +2,13 @@
 from pathlib import Path
 import os
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, simpledialog, ttk
+from zipfile import BadZipFile
 from PIL import Image, ImageTk
+
+from src.bench_profiles import list_profiles
+from src.measurement_log import REVIEW_LABELS
+from src.session_views import SessionViews
 
 NAVY = '#183353'
 TEAL = '#108b91'
@@ -15,8 +20,10 @@ MUTED = '#52657b'
 def build_interface(app):
     root = app.root
     root.title('TranKhoaAn_22021579')
-    root.geometry('1440x920')
-    root.minsize(1160, 790)
+    width = min(1440, root.winfo_screenwidth() - 32)
+    height = min(920, root.winfo_screenheight() - 88)
+    root.geometry(f'{width}x{height}+8+8')
+    root.minsize(min(1040, width), min(650, height))
     root.configure(bg=BG)
     style = ttk.Style(root)
     style.theme_use('clam')
@@ -31,6 +38,12 @@ def build_interface(app):
     style.configure('TLabelframe.Label', background=WHITE, font=('Segoe UI', 12, 'bold'))
     style.configure('TEntry', padding=5)
     style.configure('TCombobox', padding=5)
+    style.configure('TNotebook', background=BG, borderwidth=0)
+    style.configure('TNotebook.Tab', background='#e8eef4', padding=(14, 6))
+    style.map('TNotebook.Tab', background=[('selected', WHITE)], foreground=[('selected', TEAL)])
+    style.configure('Treeview', rowheight=28, background=WHITE, fieldbackground=WHITE)
+    style.configure('Treeview.Heading', padding=(5, 4), background='#e8eef4')
+    style.map('Treeview', background=[('selected', '#d8eeef')], foreground=[('selected', NAVY)])
 
     header = tk.Frame(root, bg=WHITE, padx=18, pady=6)
     header.pack(fill='x', padx=12, pady=(10, 7))
@@ -49,8 +62,15 @@ def build_interface(app):
     tk.Label(identity, text='Trần Khoa An   •   MSV: 22021579   •   Lớp: K67-M-AT', font=('Segoe UI', 11), bg=WHITE, fg=NAVY).pack(anchor='w', pady=(3, 0))
     tk.Label(identity, text='Giảng viên hướng dẫn: Đinh Trần Hiệp', font=('Segoe UI', 10), bg=WHITE, fg=MUTED).pack(anchor='w')
 
-    main = tk.Frame(root, bg=BG)
-    main.pack(fill='both', expand=True, padx=12)
+    notebook = ttk.Notebook(root)
+    notebook.pack(fill='both', expand=True, padx=12)
+    main = tk.Frame(notebook, bg=BG)
+    history = ttk.Frame(notebook)
+    experiment = ttk.Frame(notebook)
+    notebook.add(main, text="Đo trực tiếp")
+    notebook.add(history, text="Lịch sử")
+    notebook.add(experiment, text="Phiên thử nghiệm")
+    app.session_views = SessionViews(app, notebook, history, experiment)
     main.columnconfigure(0, weight=1)
     main.columnconfigure(1, weight=0, minsize=405)
     main.rowconfigure(0, weight=1)
@@ -67,6 +87,7 @@ def build_interface(app):
     tk.Label(top, text='Hình ảnh camera', bg=WHITE, fg=NAVY, font=('Segoe UI', 12, 'bold')).pack(side='left')
     app.camera_state_var = tk.StringVar(value='Chưa kết nối')
     tk.Label(top, textvariable=app.camera_state_var, bg=WHITE, fg=TEAL).pack(side='right')
+    tk.Label(top, textvariable=app.fps_display, bg=WHITE, fg=MUTED).pack(side='right', padx=14)
     video_area = tk.Frame(view, bg='#e7edf3', width=760, height=440)
     video_area.grid(row=1, column=0, sticky='nsew', padx=9, pady=(0, 9))
     video_area.grid_propagate(False)
@@ -78,7 +99,14 @@ def build_interface(app):
 
     result = tk.Frame(left, bg=WHITE, padx=14, pady=10, highlightthickness=1, highlightbackground='#d7e0e9')
     result.grid(row=1, column=0, sticky='ew', pady=(10, 0))
-    tk.Label(result, text='KẾT QUẢ ĐO', bg=WHITE, fg=NAVY, font=('Segoe UI', 11, 'bold')).pack(anchor='w')
+    result_top = tk.Frame(result, bg=WHITE)
+    result_top.pack(fill='x')
+    tk.Label(result_top, text='KẾT QUẢ ĐO', bg=WHITE, fg=NAVY,
+             font=('Segoe UI', 11, 'bold')).pack(side='left')
+    app.capture_button = ttk.Button(result_top, text='Lưu kết quả', command=app.save_sample,
+                                    style='Primary.TButton')
+    app.capture_button.pack(side='right')
+    tk.Label(result_top, text='F8', bg=WHITE, fg=MUTED).pack(side='right', padx=7)
     nums = tk.Frame(result, bg=WHITE)
     nums.pack(fill='x', pady=(7, 3))
     app.length_display = tk.StringVar(value='— mm')
@@ -131,15 +159,31 @@ def build_interface(app):
             ttk.Button(f,text=name,command=cmd,style='Primary.TButton' if primary else 'TButton').pack(side='left',expand=True,fill='x',padx=(0,5 if i<len(items)-1 else 0))
     f=group('1   Camera và nhận dạng')
     ttk.Label(f,text='Camera').grid(row=0,column=0,sticky='w')
-    ttk.Spinbox(f,from_=0,to=10,textvariable=app.camera_var,width=8).grid(row=0,column=1,sticky='ew',padx=(8,0))
+    app.camera_select = ttk.Spinbox(f, from_=0, to=10, textvariable=app.camera_var, width=8)
+    app.camera_select.grid(row=0, column=1, sticky='ew', padx=(8, 0))
     ttk.Label(f, text='Độ phân giải').grid(row=1, column=0, sticky='w', pady=(6, 2))
     app.resolution_select = ttk.Combobox(f, textvariable=app.resolution_var, state='readonly',
                                         values=app.resolution_options, width=16)
     app.resolution_select.grid(row=1, column=1, sticky='ew', padx=(8, 0), pady=(6, 2))
     ttk.Label(f,text='Chế độ nhận dạng').grid(row=2,column=0,columnspan=2,sticky='w',pady=(6,2))
-    ttk.Combobox(f,textvariable=app.detector_var,state='readonly',values=('Nền trống (khuyên dùng)','Contour (nhanh)','YOLO11-seg','Kết hợp')).grid(row=3,column=0,columnspan=2,sticky='ew')
+    ttk.Combobox(f,textvariable=app.detector_var,state='readonly',values=('Nền trống','Contour (nhanh)','YOLO11-seg','Kết hợp')).grid(row=3,column=0,columnspan=2,sticky='ew')
     row(f,'Ngưỡng tin cậy',app.conf_var,4)
     buttons(f,[('Bắt đầu',app.start,True),('Dừng',app.stop,False)],5)
+    app.detector_note_var = tk.StringVar()
+    def update_detector_note(*_):
+        mode = app.detector_var.get()
+        if mode == 'YOLO11-seg':
+            note = 'Mô hình phân vùng mặt hộp đã huấn luyện'
+        elif mode == 'Kết hợp':
+            note = 'Nền trống, đường biên và mô hình đã huấn luyện'
+        elif mode == 'Contour (nhanh)':
+            note = 'Đang dùng phương pháp đường biên'
+        else:
+            note = 'Đang dùng phương pháp nền trống'
+        app.detector_note_var.set(note)
+    app.detector_var.trace_add('write', update_detector_note)
+    update_detector_note()
+    ttk.Label(f,textvariable=app.detector_note_var,foreground=TEAL,wraplength=350).grid(row=6,column=0,columnspan=2,sticky='w',pady=(5,2))
     f=group('2   Hiệu chuẩn mặt phẳng')
     ttk.Label(f,textvariable=app.calibration_var,foreground=TEAL,wraplength=350).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,4))
     ttk.Label(f,text='Mẫu chữ nhật R × C (mm)').grid(row=1,column=0,columnspan=2,sticky='w')
@@ -149,17 +193,78 @@ def build_interface(app):
     buttons(f,[('Khóa theo ArUco',app.lock_aruco_plane,False)],5)
     row(f,'Camera–mặt phẳng (cm)',app.distance_cm_var,6)
     buttons(f,[('Ghi nền trống',app.capture_empty_background,False)],7)
-    f=group('3   Lưu mẫu đo')
-    ttk.Label(f,text='Kích thước đối chiếu D × R (mm)').grid(row=0,column=0,columnspan=2,sticky='w')
-    pair(f,app.true_length_var,app.true_width_var,1)
-    buttons(f,[('LƯU MẪU (ẢNH + CSV)',app.save_sample,True)],2)
-    ttk.Label(f,text='Một lần bấm lưu đồng thời ảnh và số liệu.',foreground=MUTED,wraplength=350).grid(row=3,column=0,columnspan=2,sticky='w',pady=(4,0))
+    f=group('3   Lưu kết quả')
+    ttk.Label(f, textvariable=app.session_display, foreground=TEAL, wraplength=350).grid(
+        row=0, column=0, columnspan=2, sticky='w', pady=(0, 3))
+    ttk.Label(f, text='Đối chiếu khi đo thường D × R (mm)').grid(row=1, column=0, columnspan=2, sticky='w')
+    pair(f, app.true_length_var, app.true_width_var, 2)
+    ttk.Label(f, text='Để 0 × 0 khi chưa biết kích thước.', foreground=MUTED).grid(
+        row=3, column=0, columnspan=2, sticky='w')
+    ttk.Label(f, text='Kiểm tra đường bao (khi thử nghiệm)', foreground=MUTED).grid(
+        row=4, column=0, columnspan=2, sticky='w', pady=(6, 2))
+    ttk.Combobox(f, textvariable=app.session_views.review, state='readonly',
+                 values=list(REVIEW_LABELS.values())).grid(row=5, column=0, columnspan=2, sticky='ew')
+    ttk.Button(f, text='Thông tin phiên thử nghiệm', command=lambda: notebook.select(experiment)).grid(
+        row=6, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+    build_profiles(app, group('4   Hồ sơ bàn đo'), buttons)
     footer=tk.Frame(root,bg=WHITE,padx=12,pady=5)
-    footer.pack(side='bottom',fill='x',pady=(8,0),before=main)
+    footer.pack(side='bottom',fill='x',pady=(8,0),before=notebook)
     tk.Label(footer,textvariable=app.status_var,bg=WHITE,fg=MUTED,anchor='w',wraplength=970).pack(side='left',fill='x',expand=True)
     ttk.Button(footer,text='Mở thư mục ảnh',command=lambda: open_images(app)).pack(side='right')
+    ttk.Button(footer, text='Lịch sử', command=lambda: notebook.select(history)).pack(side='right', padx=6)
+    def capture_key(_event):
+        if notebook.select() == str(main):
+            app.save_sample()
+    root.bind('<F8>', capture_key)
     app.result_var.trace_add('write',lambda *_: refresh_result(app))
     bind_wheel(right)
+
+
+def build_profiles(app, panel, buttons):
+    ttk.Label(panel, textvariable=app.profile_display, foreground=TEAL, wraplength=345).grid(
+        row=0, column=0, columnspan=2, sticky='w')
+    chosen = tk.StringVar()
+    selector = ttk.Combobox(panel, state='readonly', textvariable=chosen, width=20)
+    selector.grid(row=1, column=0, columnspan=2, sticky='ew', pady=4)
+
+    def refresh_profiles():
+        selector.configure(values=list(list_profiles(app.profiles_path)))
+
+    def save():
+        name = simpledialog.askstring('Lưu hồ sơ bàn đo', 'Tên hồ sơ', parent=app.root)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if name in list_profiles(app.profiles_path) and not messagebox.askyesno(
+            'Cập nhật hồ sơ', f'Ghi đè cài đặt của hồ sơ “{name}”?', parent=app.root,
+        ):
+            return
+        try:
+            app.save_bench_profile(name)
+        except (OSError, ValueError) as exc:
+            messagebox.showwarning('Không lưu được hồ sơ', str(exc), parent=app.root)
+            return
+        refresh_profiles()
+        chosen.set(name)
+
+    def apply():
+        if not chosen.get():
+            messagebox.showinfo('Chọn hồ sơ', 'Chọn một hồ sơ trong danh sách.', parent=app.root)
+            return
+        try:
+            app.apply_bench_profile(chosen.get())
+        except (OSError, ValueError, KeyError, BadZipFile) as exc:
+            messagebox.showerror('Không mở được hồ sơ', str(exc), parent=app.root)
+
+    def moved():
+        if messagebox.askyesno('Camera đã di chuyển',
+                               'Hiệu chuẩn và ảnh nền hiện tại cần được ghi lại. Tiếp tục?',
+                               parent=app.root):
+            app.camera_moved()
+
+    buttons(panel, [('Áp dụng', apply, True), ('Lưu hồ sơ', save, False)], 2)
+    buttons(panel, [('Camera đã di chuyển', moved, False)], 3)
+    refresh_profiles()
 
 
 def refresh_result(app):

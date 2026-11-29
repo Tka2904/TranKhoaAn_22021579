@@ -18,10 +18,11 @@ desktop.ini
 /measurement_calibration.json
 /calibration.npz
 
-# Downloaded model weights
+# Model weights
 *.pt
 *.pth
-models/
+/models/*
+!/models/target_surface.pt
 
 # Temporary documents and logs
 doc_review/
@@ -30,3 +31,9 @@ report_assets/
 *.log
 ~$*.docx
 
+# Local measurement output
+/bench_profiles/
+/measurement_backgrounds/
+/measurements.lock
+/measurement_images/original/
+/measurement_images/measurement_*.png

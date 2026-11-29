@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import json
 import threading
 import time
@@ -8,30 +7,23 @@ import tkinter as tk
 from collections import deque
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import messagebox
 
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
+from src.capture_workflow import CaptureWorkflow
 from src.detectors import BackgroundDifferenceDetector, ClassicalContourDetector, Detection, YoloSegmenter
-from src.measurement import MarkerTracker, load_camera_calibration, marker_homography, measure_contour, transform_points
+from src.measurement import CameraCalibration, MarkerTracker, load_camera_calibration, marker_homography, measure_contour, transform_points
 
 
 ROOT = Path(__file__).resolve().parent
 PLANE_FILE = ROOT / "plane_calibration.json"
-RESULTS_FILE = ROOT / "measurements.csv"
 BACKGROUND_FILE = ROOT / "background_reference.png"
-SNAPSHOTS_DIR = ROOT / "measurement_images"
-RESULT_FIELDS = [
-    "sample_id", "image_file", "timestamp", "frame_id", "label", "confidence",
-    "length_mm", "width_mm", "true_length_mm", "true_width_mm",
-    "abs_error_length_mm", "abs_error_width_mm", "ape_length_pct", "ape_width_pct",
-    "distance_cm", "rectangularity", "stability_cv", "plane_source", "intrinsic_calibrated",
-]
 
 
-class MeasurementApp:
+class MeasurementApp(CaptureWorkflow):
     """Measure planar length/width with a calibrated monocular webcam."""
 
     def __init__(self, root: tk.Tk):
@@ -92,7 +84,7 @@ class MeasurementApp:
         configured_size = f'{self.config["camera_width"]} × {self.config["camera_height"]}'
         self.resolution_options = tuple(dict.fromkeys(("1280 × 720", "1920 × 1080", configured_size)))
         self.resolution_var = tk.StringVar(value=configured_size)
-        self.detector_var = tk.StringVar(value="Nền trống (khuyên dùng)")
+        self.detector_var = tk.StringVar(value="YOLO11-seg")
         self.conf_var = tk.DoubleVar(value=self.config["confidence"])
         self.marker_size_var = tk.DoubleVar(value=self.config["marker_size_mm"])
         self.reference_width_var = tk.DoubleVar(value=210.0)
@@ -103,8 +95,10 @@ class MeasurementApp:
         self.result_var = tk.StringVar(value="Chưa có kết quả")
         self.status_var = tk.StringVar(value="Bấm Bắt đầu, sau đó hiệu chuẩn mặt phẳng đo")
         self.calibration_var = tk.StringVar(value="Mặt phẳng: chưa hiệu chuẩn")
+        self._init_workflow(ROOT)
         self._load_saved_plane()
         self._build_ui()
+        self.detector_var.trace_add("write", self._reset_frame_state)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
     def _build_ui(self):
@@ -123,6 +117,7 @@ class MeasurementApp:
             size = payload.get("image_size")
             self.plane_image_size = tuple(int(v) for v in size) if size else None
             self.plane_source = str(payload.get("source", "đã lưu"))
+            self.plane_camera_index = payload.get("camera_index")
             self.calibration_var.set(f"Mặt phẳng: {self.plane_source} (đã lưu)")
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             self.plane_h = None
@@ -132,14 +127,19 @@ class MeasurementApp:
             return
         height, width = self.last_frame.shape[:2]
         payload = {"version": 1, "source": self.plane_source, "image_size": [width, height],
-                   "homography": self.plane_h.tolist(), "created_at": datetime.now().isoformat(timespec="seconds")}
+                   "homography": self.plane_h.tolist(), "camera_index": self.active_camera_index, "created_at": datetime.now().isoformat(timespec="seconds")}
         PLANE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         self.plane_image_size = (width, height)
+        self.plane_camera_index = self.active_camera_index
 
     def start(self):
         if self.running:
             return
-        index = int(self.camera_var.get())
+        try:
+            index = self.camera_var.get()
+        except tk.TclError:
+            messagebox.showwarning("Camera không hợp lệ", "Hãy nhập số camera.")
+            return
         requested_width, requested_height = map(int, self.resolution_var.get().split(" × "))
         capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         if not capture.isOpened():
@@ -158,14 +158,26 @@ class MeasurementApp:
             messagebox.showerror("Không nhận được hình", "Thử độ phân giải khác hoặc kiểm tra kết nối camera.")
             return
         height, width = frame.shape[:2]
-        if self.plane_h is None:
-            self._load_saved_plane()
         self.calibration = load_camera_calibration(ROOT / self.config.get("calibration_file", "calibration.npz"),
                                                    width, height, float(self.config.get("camera_horizontal_fov_deg", 68.0)))
-        if self.plane_image_size and self.plane_image_size != (width, height):
+        size_changed = self.plane_image_size and self.plane_image_size != (width, height)
+        camera_changed = self.plane_camera_index is not None and self.plane_camera_index != index
+        if size_changed or camera_changed:
             self.plane_h = None
-            self.calibration_var.set("Mặt phẳng: phải hiệu chuẩn lại do đổi độ phân giải")
-        self.history.clear()
+            self._clear_profile_label()
+            self.background_detector.set_background(None)
+            self.background_identity = None
+            reason = "đổi độ phân giải" if size_changed else "đổi camera"
+            self.calibration_var.set(f"Mặt phẳng: cần hiệu chuẩn lại do {reason}")
+        if self.plane_h is not None and self.plane_camera_index is None:
+            self.plane_camera_index = index
+        if self.active_profile and self.profile_intrinsics is not None:
+            matrix, distortion, approximate = self.profile_intrinsics
+            self.calibration = CameraCalibration(matrix, distortion, (width, height), approximate)
+        self.active_camera_index = index
+        self.camera_select.configure(state="disabled")
+        self._reset_frame_state()
+        self.frame_times.clear()
         self.recent_frames.clear()
         self.target_bbox = None
         self.marker_corners = None
@@ -195,9 +207,13 @@ class MeasurementApp:
         self.status_var.set("Đã dừng camera")
         self.camera_state_var.set("Đã dừng")
         self.resolution_select.configure(state="readonly")
+        self.camera_select.configure(state="normal")
         self.last_frame = None
-        self.last_annotated = None
-        self.last_result = None
+        self._reset_frame_state()
+        self.frame_times.clear()
+        self.fps_display.set("")
+        self.video_label.configure(image="", text="CAMERA ĐÃ DỪNG")
+        self.video_label.image = None
         self.result_var.set("Đã dừng camera")
 
     def _undistort(self, frame: np.ndarray) -> np.ndarray:
@@ -235,14 +251,20 @@ class MeasurementApp:
                     self.inference_busy = False
 
     def _submit_yolo(self, frame: np.ndarray):
-        if self.detector_var.get() in {"Contour (nhanh)", "Nền trống (khuyên dùng)"}:
+        if self.detector_var.get() in {"Contour (nhanh)", "Nền trống"}:
             return
         if self.frame_id % max(1, int(self.config.get("inference_every_n_frames", 3))):
             return
         with self.inference_lock:
             if self.inference_busy or self.inference_job is not None:
                 return
-            self.inference_job = (self.frame_id, frame.copy(), float(self.conf_var.get()))
+            try:
+                confidence = self.conf_var.get()
+            except tk.TclError:
+                confidence = float(self.config["confidence"])
+            if not np.isfinite(confidence) or not 0 <= confidence <= 1:
+                confidence = float(self.config["confidence"])
+            self.inference_job = (self.frame_id, frame.copy(), confidence)
             self.inference_event.set()
 
     @staticmethod
@@ -264,7 +286,7 @@ class MeasurementApp:
         mode = self.detector_var.get()
         background = (self.background_detector.detect(frame, int(self.config.get("max_objects", 8)))
                       if self.background_detector.ready else [])
-        if mode == "Nền trống (khuyên dùng)":
+        if mode == "Nền trống":
             return background
         contours = self.contour_detector.detect(frame, int(self.config.get("max_objects", 8)))
         if mode == "Contour (nhanh)":
@@ -292,11 +314,14 @@ class MeasurementApp:
             return
         background = np.median(np.stack(tuple(self.recent_frames), axis=0), axis=0).astype(np.uint8)
         self.background_detector.set_background(background)
-        self._write_png(BACKGROUND_FILE, background)
-        self.detector_var.set("Nền trống (khuyên dùng)")
-        self.history.clear()
-        self.target_bbox = None
-        self.status_var.set("Đã ghi nền trống; bây giờ đặt một vật vào dấu ngắm")
+        try:
+            self._write_png(BACKGROUND_FILE, background)
+        except (OSError, cv2.error) as exc:
+            messagebox.showwarning("Không ghi được nền vào tệp", str(exc))
+        self.background_identity = None
+        self._clear_profile_label()
+        self._reset_frame_state()
+        self.status_var.set(f"Đã ghi nền trống | Chế độ: {self.detector_var.get()}")
 
     def _select_target(self, detections: list[Detection], shape) -> Detection | None:
         height, width = shape[:2]
@@ -315,7 +340,10 @@ class MeasurementApp:
             object_center = np.array([x + w / 2.0, y + h / 2.0])
             distance = np.linalg.norm(object_center - center) / max(width, height)
             continuity = self._iou((x, y, w, h), self.target_bbox)
-            candidates.append((distance - 0.35 * continuity - 0.03 * np.log1p(area), detection))
+            confidence_weight = float(self.config.get("target_confidence_weight", 0.0))
+            confidence = float(detection.confidence) if detection.confidence is not None else 0.0
+            candidates.append((distance - 0.35 * continuity - 0.03 * np.log1p(area)
+                               - confidence_weight * confidence, detection))
         if not candidates:
             self.target_bbox = None
             return None
@@ -331,7 +359,13 @@ class MeasurementApp:
         side_px = np.linalg.norm(corners - np.roll(corners, -1, axis=0), axis=1)
         if float(np.min(side_px)) < float(self.config.get("marker_min_side_px", 55)):
             return
-        self.plane_h = marker_homography(corners, float(self.marker_size_var.get()))
+        try:
+            marker_size = self.marker_size_var.get()
+        except tk.TclError:
+            return
+        if not np.isfinite(marker_size) or marker_size <= 0:
+            return
+        self.plane_h = marker_homography(corners, marker_size)
         self.plane_image_size = (frame.shape[1], frame.shape[0])
         self.plane_source = "ArUco theo từng khung"
         self.calibration_var.set("Mặt phẳng: ArUco đang được nhận dạng")
@@ -340,21 +374,35 @@ class MeasurementApp:
         if self.marker_corners is None or self.last_frame is None:
             messagebox.showwarning("Chưa thấy ArUco", "Đưa đầy đủ marker ArUco ID 0 vào ảnh rồi thử lại.")
             return
-        self.plane_h = marker_homography(self.marker_corners, float(self.marker_size_var.get()))
+        try:
+            marker_size = self.marker_size_var.get()
+            if not np.isfinite(marker_size) or marker_size <= 0:
+                raise ValueError
+        except (tk.TclError, ValueError):
+            messagebox.showwarning("Kích thước ArUco không hợp lệ", "Hãy nhập cạnh ArUco lớn hơn 0 mm.")
+            return
+        self.plane_h = marker_homography(self.marker_corners, marker_size)
         self.plane_source = "ArUco khóa cố định"
+        self._clear_profile_label()
         self._save_plane()
         self.calibration_var.set("Mặt phẳng: đã khóa theo ArUco; không di chuyển camera")
-        self.history.clear()
+        self._reset_frame_state()
 
     def begin_manual_calibration(self):
         if self.last_frame is None:
             messagebox.showwarning("Chưa có hình", "Hãy mở camera trước khi hiệu chuẩn.")
             return
-        if self.reference_width_var.get() <= 0 or self.reference_height_var.get() <= 0:
-            messagebox.showerror("Kích thước không hợp lệ", "Chiều rộng và chiều cao mẫu phải lớn hơn 0 mm.")
+        try:
+            dims = (self.reference_width_var.get(), self.reference_height_var.get())
+            if any(not np.isfinite(value) or value <= 0 for value in dims):
+                raise ValueError
+        except (tk.TclError, ValueError):
+            messagebox.showerror("Kích thước không hợp lệ", "Hai cạnh mẫu phải lớn hơn 0 mm.")
             return
+        self.manual_dimensions = dims
         self.manual_points = []
         self.manual_mode = True
+        self._reset_frame_state()
         self.status_var.set("Nhấp 4 góc mẫu theo thứ tự: trên-trái, trên-phải, dưới-phải, dưới-trái")
 
     def _on_video_click(self, event):
@@ -370,7 +418,7 @@ class MeasurementApp:
         if len(self.manual_points) < 4:
             return
         src = np.asarray(self.manual_points, dtype=np.float32)
-        w_mm, h_mm = float(self.reference_width_var.get()), float(self.reference_height_var.get())
+        w_mm, h_mm = self.manual_dimensions
         dst = np.array([[0, 0], [w_mm, 0], [w_mm, h_mm], [0, h_mm]], dtype=np.float32)
         if abs(cv2.contourArea(src.reshape(-1, 1, 2))) < 500:
             self.manual_points = []
@@ -379,20 +427,26 @@ class MeasurementApp:
         self.plane_h = cv2.getPerspectiveTransform(src, dst)
         self.plane_source = f"mẫu {w_mm:g}×{h_mm:g} mm"
         self.manual_mode = False
+        self._clear_profile_label()
         self._save_plane()
         self.calibration_var.set(f"Mặt phẳng: {self.plane_source}; không di chuyển camera")
         self.status_var.set("Hiệu chuẩn xong; đưa vật vào dấu ngắm giữa ảnh")
-        self.history.clear()
+        self._reset_frame_state()
 
     def clear_plane(self):
         self.plane_h = None
         self.plane_image_size = None
+        self.plane_camera_index = None
+        self.plane_source = "chưa hiệu chuẩn"
         self.marker_corners = None
         self.manual_points = []
         self.manual_mode = False
-        self.history.clear()
-        if PLANE_FILE.exists():
-            PLANE_FILE.unlink()
+        self._clear_profile_label()
+        self._reset_frame_state()
+        try:
+            (self.project_path / PLANE_FILE.name).unlink(missing_ok=True)
+        except OSError as exc:
+            messagebox.showwarning("Không xóa được hiệu chuẩn lưu sẵn", str(exc), parent=self.root)
         self.calibration_var.set("Mặt phẳng: chưa hiệu chuẩn")
         self.result_var.set("CHƯA HIỆU CHUẨN")
 
@@ -406,7 +460,10 @@ class MeasurementApp:
 
     def _annotate(self, frame: np.ndarray) -> np.ndarray:
         canvas = frame.copy()
-        self._automatic_marker(frame)
+        self.frame_reason = ""
+        self.frame_pending = False
+        if not self.manual_mode and not self.active_profile:
+            self._automatic_marker(frame)
         self._submit_yolo(frame)
         if self.marker_corners is not None:
             cv2.polylines(canvas, [np.round(self.marker_corners).astype(np.int32)], True, (0, 180, 255), 2)
@@ -416,28 +473,29 @@ class MeasurementApp:
             cv2.circle(canvas, tuple(np.round(point).astype(int)), 7, (255, 0, 255), -1)
         height, width = frame.shape[:2]
         cv2.drawMarker(canvas, (width // 2, height // 2), (255, 255, 255), cv2.MARKER_CROSS, 42, 2)
+        if self.manual_mode:
+            self._reject_frame(f"Đang chọn góc hiệu chuẩn ({len(self.manual_points)}/4)")
+            return canvas
         if self.plane_h is None:
-            self.last_result = None
-            self.result_var.set("CHƯA HIỆU CHUẨN MẶT PHẲNG")
+            self._reject_frame("CHƯA HIỆU CHUẨN MẶT PHẲNG")
             cv2.putText(canvas, "Can ArUco hoac chon 4 goc mau chuan", (25, 45),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2, cv2.LINE_AA)
             return canvas
 
         background = self.background_detector.background
-        if self.detector_var.get() == "Nền trống (khuyên dùng)" and (background is None or background.shape != frame.shape):
-            self.last_result = None
-            self.result_var.set("HÃY DỌN HẾT VẬT RỒI BẤM GHI NỀN TRỐNG")
+        if self.detector_var.get() == "Nền trống" and (background is None or background.shape != frame.shape):
+            self._reject_frame("HÃY DỌN HẾT VẬT RỒI BẤM GHI NỀN TRỐNG")
             return canvas
 
         detection = self._select_target(self._detections(frame), frame.shape)
         if detection is None:
-            self.last_result = None
-            self.result_var.set("Đưa vật dạng hộp vào dấu ngắm")
+            reason = ("YOLO chưa sẵn sàng" if self.detector_var.get() == "YOLO11-seg" and self.yolo_error
+                      else "Không tìm thấy vật phù hợp trong khung")
+            self._reject_frame(reason)
             return canvas
         measurement = measure_contour(detection.contour, self.plane_h)
         if measurement is None:
-            self.last_result = None
-            self.result_var.set("Không xác định được hình chữ nhật bao")
+            self._reject_frame("Không xác định được hình chữ nhật bao")
             return canvas
         rectangularity = self._rectangularity(detection.contour, self.plane_h)
         dimensions = np.array([measurement.length_mm, measurement.width_mm], dtype=np.float64)
@@ -462,26 +520,34 @@ class MeasurementApp:
                     (max(10, measurement.center_px[0] - 190), max(30, measurement.center_px[1] - 30)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
         if not accepted_geometry:
-            self.last_result = None
-            self.result_var.set(f"TỪ CHỐI: hình dạng chưa đủ chữ nhật ({rectangularity:.0%})")
+            reason = (f"Hình dạng chưa đủ chữ nhật ({rectangularity:.0%})"
+                      if rectangularity < float(self.config.get("minimum_rectangularity", 0.62))
+                      else "Kích thước ngoài phạm vi đo")
+            self._reject_frame(f"TỪ CHỐI: {reason}")
         elif not stable:
             self.last_result = None
+            self.frame_pending = True
+            self.frame_reason = "Kết quả chưa ổn định"
             self.result_var.set(f"Đang ổn định {len(self.history)}/{stable_count}: {median[0]:.1f} × {median[1]:.1f} mm")
         else:
             self.last_result = {
                 "timestamp": datetime.now().isoformat(timespec="milliseconds"), "frame_id": self.frame_id,
                 "label": label, "confidence": detection.confidence, "length_mm": float(median[0]),
                 "width_mm": float(median[1]), "rectangularity": rectangularity, "stability_cv": cv,
-                "distance_cm": float(self.distance_cm_var.get()), "plane_source": self.plane_source,
+                "distance_cm": self._optional_distance(), "plane_source": self.plane_source,
                 "intrinsic_calibrated": bool(self.calibration and not self.calibration.approximate),
             }
             self.result_var.set(f"{median[0]:.1f} × {median[1]:.1f} mm | ổn định {max(0.0, 1.0-cv):.1%} | hình học {rectangularity:.0%}")
         intrinsic = "đã hiệu chuẩn nội tại" if self.calibration and not self.calibration.approximate else "chưa hiệu chuẩn nội tại"
-        yolo = f" | YOLO {self.inference_ms:.0f} ms" if self.detector_var.get() != "Contour (nhanh)" else ""
-        if self.yolo_error:
-            yolo = " | YOLO lỗi, đang dùng contour"
+        mode = self.detector_var.get()
+        if mode in {"YOLO11-seg", "Kết hợp"}:
+            detector_note = f"{mode} | YOLO {self.inference_ms:.0f} ms"
+            if self.yolo_error:
+                detector_note = f"{mode} | YOLO chưa sẵn sàng"
+        else:
+            detector_note = mode
         if time.monotonic() >= self.notice_until:
-            self.status_var.set(f"{intrinsic} | {self.plane_source}{yolo}")
+            self.status_var.set(f"{intrinsic} | {self.plane_source} | {detector_note}")
         return canvas
 
     def _update_frame(self, frame=None):
@@ -495,15 +561,25 @@ class MeasurementApp:
                 self.result_var.set("Mất tín hiệu camera")
                 return
         self.frame_id += 1
+        processing_start = time.perf_counter()
+        self.raw_frame = frame
+        self.frame_timestamp = datetime.now().isoformat(timespec="milliseconds")
         frame = self._undistort(frame)
         self.last_frame = frame.copy()
         self.recent_frames.append(frame.copy())
         annotated = self._annotate(frame)
-        self.last_annotated = annotated.copy()
+        self.last_annotated = annotated
+        current_time = time.perf_counter()
+        self.frame_ms = (current_time - processing_start) * 1000.0
+        self.frame_times.append(current_time)
+        fps = self._update_fps()
+        self.fps_display.set(f"{fps:.1f} khung cập nhật/giây" if fps is not None else "")
         self._show_frame(annotated)
         self.frame_job = self.root.after(15, self._update_frame)
 
     def _show_frame(self, frame: np.ndarray):
+        if not self.video_label.winfo_viewable():
+            return
         image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
         area_w, area_h = max(1, self.video_label.winfo_width()), max(1, self.video_label.winfo_height())
         scale = min(area_w / image.width, area_h / image.height)
@@ -512,7 +588,7 @@ class MeasurementApp:
         self.display_scale = scale
         self.display_offset = ((area_w - shown_w) // 2, (area_h - shown_h) // 2)
         photo = ImageTk.PhotoImage(image.resize((shown_w, shown_h), Image.Resampling.LANCZOS))
-        self.video_label.configure(image=photo)
+        self.video_label.configure(image=photo, text="")
         self.video_label.image = photo
 
     @staticmethod
@@ -523,76 +599,6 @@ class MeasurementApp:
         encoded.tofile(str(output))
         if not output.exists() or output.stat().st_size == 0:
             raise OSError("Tệp ảnh không được tạo")
-
-    @staticmethod
-    def _append_csv_row(result: dict):
-        existing_rows: list[dict] = []
-        rewrite = False
-        if RESULTS_FILE.exists() and RESULTS_FILE.stat().st_size > 0:
-            with RESULTS_FILE.open("r", newline="", encoding="utf-8-sig") as handle:
-                reader = csv.DictReader(handle)
-                existing_rows = list(reader)
-                rewrite = list(reader.fieldnames or []) != RESULT_FIELDS
-        mode = "w" if rewrite or not RESULTS_FILE.exists() else "a"
-        with RESULTS_FILE.open(mode, newline="", encoding="utf-8-sig") as handle:
-            writer = csv.DictWriter(handle, fieldnames=RESULT_FIELDS)
-            if mode == "w":
-                writer.writeheader()
-                for row in existing_rows:
-                    writer.writerow({key: row.get(key, "") for key in RESULT_FIELDS})
-            writer.writerow({key: result.get(key, "") for key in RESULT_FIELDS})
-
-    def save_sample(self):
-        if self.last_annotated is None or self.last_result is None:
-            messagebox.showwarning("Chưa có phép đo hợp lệ",
-                                   "Giữ vật ổn định đến khi kết quả được chấp nhận rồi mới lưu mẫu.")
-            return
-        try:
-            true_l = float(self.true_length_var.get())
-            true_w = float(self.true_width_var.get())
-        except (ValueError, tk.TclError):
-            messagebox.showwarning("Kích thước chuẩn không hợp lệ", "Hãy nhập D và R bằng đơn vị mm.")
-            return
-        if true_l <= 0 or true_w <= 0:
-            messagebox.showwarning("Thiếu kích thước chuẩn",
-                                   "Hãy nhập kích thước thật D × R trước khi lưu mẫu.")
-            return
-
-        # Tkinter xử lý nút bấm và cập nhật khung hình trên cùng một luồng; hai bản sao
-        # này vì vậy thuộc chính xác cùng một khung hình và không thể lệch nhau.
-        annotated = self.last_annotated.copy()
-        result = dict(self.last_result)
-        true_l, true_w = sorted((true_l, true_w), reverse=True)
-        result.update({
-            "true_length_mm": true_l,
-            "true_width_mm": true_w,
-            "abs_error_length_mm": abs(result["length_mm"] - true_l),
-            "abs_error_width_mm": abs(result["width_mm"] - true_w),
-            "ape_length_pct": abs(result["length_mm"] - true_l) / true_l * 100.0,
-            "ape_width_pct": abs(result["width_mm"] - true_w) / true_w * 100.0,
-        })
-
-        SNAPSHOTS_DIR.mkdir(parents=True, exist_ok=True)
-        captured_at = datetime.now()
-        sample_id = f"measurement_{captured_at:%Y%m%d_%H%M%S_%f}"
-        output = SNAPSHOTS_DIR / f"{sample_id}.png"
-        result.update({
-            "sample_id": sample_id,
-            "image_file": str(output.relative_to(ROOT)),
-            "timestamp": captured_at.isoformat(timespec="milliseconds"),
-        })
-        try:
-            self._write_png(output, annotated)
-            self._append_csv_row(result)
-        except (OSError, PermissionError, cv2.error) as exc:
-            if output.exists():
-                output.unlink()
-            messagebox.showerror("Không lưu được mẫu",
-                                 f"Không thể lưu đồng thời ảnh và số liệu.\n\n{exc}\n\n"
-                                 "Nếu measurements.csv đang mở trong Excel, hãy đóng file rồi thử lại.")
-            return
-        self.notice_until = time.monotonic() + 4.0
-        self.status_var.set(f"ĐÃ LƯU CÙNG MỘT MẪU: {output.name} + measurements.csv")
 
     def close(self):
         self.stop()

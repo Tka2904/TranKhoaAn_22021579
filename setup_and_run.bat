@@ -13,6 +13,7 @@ if errorlevel 1 (
 if not exist ".venv\Scripts\python.exe" (
   echo Đang tạo môi trường Python...
   py -3 -m venv .venv
+  if errorlevel 1 exit /b 1
 )
 
 echo Đang cài đặt thư viện cần thiết...
@@ -24,6 +25,5 @@ if errorlevel 1 (
   exit /b 1
 )
 
-".venv\Scripts\python.exe" app.py
-if errorlevel 1 pause
-
+call "%~dp0run.bat"
+exit /b %errorlevel%
