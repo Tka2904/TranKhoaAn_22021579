@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import csv
+import math
 import os
+from collections import defaultdict
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,6 +18,7 @@ RESULT_FIELDS = [
     "angle_deg", "lighting", "attempt", "status", "reason", "target_review",
     "operator_note", "detector_mode", "model", "camera_index", "image_width",
     "image_height", "profile_name", "calibration", "background_file", "frame_ms", "fps",
+    "target_x_px", "target_y_px", "within_grid", "tolerance_mm", "within_tolerance",
 ]
 
 STATUS_LABELS = {"accepted": "Trả số đo", "rejected": "Từ chối", "pending": "Chưa ổn định"}
@@ -108,3 +111,44 @@ def session_summary(rows: list[dict], session_id: str) -> dict[str, int]:
         "pending": sum(row_status(row) == "pending" for row in selected),
         "wrong": sum(row.get("target_review") == "wrong" for row in selected),
     }
+
+
+STAT_FIELDS = (
+    "object_code", "detector_mode", "total", "returned", "wrong_target", "n_errors",
+    "bias_l_mm", "bias_w_mm", "mae_l_mm", "mae_w_mm", "rmse_l_mm", "rmse_w_mm",
+)
+
+
+def session_statistics(rows, session_id):
+    """Group logged trials without dropping rejections or accepted wrong targets."""
+    groups = defaultdict(list)
+    for row in rows:
+        if session_id and row.get("session_id") == session_id:
+            key = row.get("object_code") or "", row.get("detector_mode") or ""
+            groups[key].append(row)
+    summaries = []
+    for (code, mode), trials in sorted(groups.items()):
+        returned = [row for row in trials if row_status(row) == "accepted"]
+        errors = []
+        for row in returned:
+            try:
+                L, W, ref_l, ref_w = (float(row[field]) for field in (
+                    "length_mm", "width_mm", "true_length_mm", "true_width_mm",
+                ))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if all(math.isfinite(value) and value > 0 for value in (L, W, ref_l, ref_w)):
+                errors.append((L - ref_l, W - ref_w))
+        summary = dict(object_code=code, detector_mode=mode, total=len(trials), returned=len(returned),
+                       wrong_target=sum(row.get("target_review") == "wrong" for row in trials),
+                       n_errors=len(errors))
+        for side, index in (("l", 0), ("w", 1)):
+            values = [error[index] for error in errors]
+            if not values:
+                continue
+            count = len(values)
+            summary[f"bias_{side}_mm"] = math.fsum(values) / count
+            summary[f"mae_{side}_mm"] = math.fsum(map(abs, values)) / count
+            summary[f"rmse_{side}_mm"] = math.sqrt(math.fsum(value ** 2 for value in values) / count)
+        summaries.append(summary)
+    return summaries

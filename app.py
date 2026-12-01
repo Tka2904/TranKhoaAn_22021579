@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
 import tkinter as tk
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from tkinter import messagebox
 
 import cv2
@@ -14,8 +17,9 @@ import numpy as np
 from PIL import Image, ImageTk
 
 from src.capture_workflow import CaptureWorkflow
+from src.grid_calibration import find_grid, grid_region_status
 from src.detectors import BackgroundDifferenceDetector, ClassicalContourDetector, Detection, YoloSegmenter
-from src.measurement import CameraCalibration, MarkerTracker, load_camera_calibration, marker_homography, measure_contour, transform_points
+from src.measurement import CameraCalibration, MarkerTracker, load_camera_calibration, marker_homography, measure_planar_face
 
 
 ROOT = Path(__file__).resolve().parent
@@ -47,6 +51,12 @@ class MeasurementApp(CaptureWorkflow):
         self.marker_corners: np.ndarray | None = None
         self.manual_points: list[tuple[float, float]] = []
         self.manual_mode = False
+        self.grid_details = None
+        self.plane_intrinsic_id = None
+        self.target_point = None
+        self.grid_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plane-grid")
+        self.grid_job = None
+        self.grid_generation = 0
 
         self.contour_detector = ClassicalContourDetector(self.config["min_object_area_px"])
         self.background_detector = BackgroundDifferenceDetector(
@@ -92,6 +102,10 @@ class MeasurementApp(CaptureWorkflow):
         self.distance_cm_var = tk.DoubleVar(value=50.0)
         self.true_length_var = tk.DoubleVar(value=0.0)
         self.true_width_var = tk.DoubleVar(value=0.0)
+        self.tolerance_var = tk.StringVar(value="2")
+        self.grid_overlay_var = tk.BooleanVar(value=False)
+        self.region_display = tk.StringVar()
+        self.target_display = tk.StringVar(value="Tâm ảnh")
         self.result_var = tk.StringVar(value="Chưa có kết quả")
         self.status_var = tk.StringVar(value="Bấm Bắt đầu, sau đó hiệu chuẩn mặt phẳng đo")
         self.calibration_var = tk.StringVar(value="Mặt phẳng: chưa hiệu chuẩn")
@@ -118,19 +132,100 @@ class MeasurementApp(CaptureWorkflow):
             self.plane_image_size = tuple(int(v) for v in size) if size else None
             self.plane_source = str(payload.get("source", "đã lưu"))
             self.plane_camera_index = payload.get("camera_index")
-            self.calibration_var.set(f"Mặt phẳng: {self.plane_source} (đã lưu)")
+            self.grid_details = payload.get("grid")
+            self.plane_intrinsic_id = payload.get("intrinsics_id")
+            self.calibration_var.set(self.plane_label("đã lưu"))
         except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
             self.plane_h = None
+            self.grid_details = None
 
-    def _save_plane(self):
-        if self.plane_h is None or self.last_frame is None:
-            return
+    def plane_label(self, note=""):
+        if self.grid_details:
+            grid = self.grid_details
+            return (f"Mặt phẳng: {self.plane_source} · {grid['points']}/{grid['total']} góc · "
+                    f"RMS khớp {grid['rms_px']:.2f} px · phủ {grid['coverage']:.0%} ảnh"
+                    + (f" · {note}" if note else ""))
+        return f"Mặt phẳng: {self.plane_source}" + (f" · {note}" if note else "")
+
+    def _intrinsic_id(self):
+        if self.calibration is None or self.calibration.approximate:
+            return "uncorrected"
+        data = np.concatenate((self.calibration.camera_matrix.ravel(),
+                               self.calibration.distortion.ravel())).astype("<f8")
+        return hashlib.sha256(data.tobytes()).hexdigest()
+
+    def _save_plane(self, homography, source, grid=None):
         height, width = self.last_frame.shape[:2]
-        payload = {"version": 1, "source": self.plane_source, "image_size": [width, height],
-                   "homography": self.plane_h.tolist(), "camera_index": self.active_camera_index, "created_at": datetime.now().isoformat(timespec="seconds")}
-        PLANE_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        intrinsic_id = self._intrinsic_id()
+        payload = {"version": 2, "source": source, "image_size": [width, height],
+                   "homography": homography.tolist(), "camera_index": self.active_camera_index,
+                   "created_at": datetime.now().isoformat(timespec="seconds"), "grid": grid,
+                   "intrinsics_id": intrinsic_id}
+        staged = None
+        try:
+            with NamedTemporaryFile(dir=self.project_path, suffix=".tmp", delete=False,
+                                    mode="w", encoding="utf-8") as handle:
+                staged = Path(handle.name)
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            staged.replace(self.project_path / PLANE_FILE.name)
+        except OSError as exc:
+            messagebox.showerror("Không lưu được hiệu chuẩn", str(exc), parent=self.root)
+            return False
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
+        self.grid_generation += 1
+        self.plane_h = homography
+        self.plane_source = source
+        self.grid_details = grid
+        self.plane_intrinsic_id = intrinsic_id
         self.plane_image_size = (width, height)
         self.plane_camera_index = self.active_camera_index
+        self._clear_profile_label()
+        self.clear_target_point()
+        self.calibration_var.set(self.plane_label("giữ camera cố định"))
+        return True
+
+    def begin_grid_calibration(self, columns, rows, square_mm):
+        if not self.running or self.last_frame is None or self.manual_mode:
+            messagebox.showinfo("Hiệu chuẩn bàn cờ",
+                                "Mở camera và kết thúc thao tác chọn bốn góc trước.",
+                                parent=self.root)
+            return
+        if self.grid_job is not None:
+            return
+        generation = self.grid_generation
+        frame = self.last_frame.copy()
+        self.status_var.set("Đang tìm góc bàn cờ…")
+        self.notice_until = time.monotonic() + 4.0
+        self.grid_job = self.grid_executor.submit(find_grid, frame, columns, rows, square_mm)
+        self._check_grid_job(generation)
+
+    def _check_grid_job(self, generation):
+        if not self.grid_job.done():
+            self.root.after(35, self._check_grid_job, generation)
+            return
+        job, self.grid_job = self.grid_job, None
+        if not self.running or self.manual_mode or generation != self.grid_generation:
+            return
+        try:
+            homography, grid = job.result()
+        except (ValueError, cv2.error, np.linalg.LinAlgError) as exc:
+            self.status_var.set("Không hiệu chuẩn được bằng bàn cờ")
+            messagebox.showwarning("Kiểm tra bàn cờ", str(exc), parent=self.root)
+            return
+        source = f"bàn cờ {grid['columns']} × {grid['rows']}"
+        if self._save_plane(homography, source, grid):
+            if self.detector_var.get() in {"Nền trống", "Kết hợp"}:
+                self.status_var.set("Đã hiệu chuẩn. Bỏ bàn cờ rồi ghi lại nền trống nếu bố trí thay đổi.")
+            else:
+                self.status_var.set("Đã hiệu chuẩn. Bỏ bàn cờ và đặt mặt cần đo cùng cao độ.")
+            self.notice_until = time.monotonic() + 5.0
+
+    def clear_target_point(self, _event=None):
+        self.target_point = None
+        self.target_display.set("Tâm ảnh")
+        self._reset_frame_state()
 
     def start(self):
         if self.running:
@@ -162,12 +257,18 @@ class MeasurementApp(CaptureWorkflow):
                                                    width, height, float(self.config.get("camera_horizontal_fov_deg", 68.0)))
         size_changed = self.plane_image_size and self.plane_image_size != (width, height)
         camera_changed = self.plane_camera_index is not None and self.plane_camera_index != index
-        if size_changed or camera_changed:
+        intrinsics_changed = (self.plane_h is not None and not self.active_profile
+                              and self.plane_intrinsic_id is not None
+                              and self.plane_intrinsic_id != self._intrinsic_id())
+        if size_changed or camera_changed or intrinsics_changed:
             self.plane_h = None
+            self.plane_intrinsic_id = None
+            self.grid_details = None
             self._clear_profile_label()
             self.background_detector.set_background(None)
             self.background_identity = None
-            reason = "đổi độ phân giải" if size_changed else "đổi camera"
+            reason = ("đổi độ phân giải" if size_changed else
+                      "đổi camera" if camera_changed else "đổi tệp nội tại")
             self.calibration_var.set(f"Mặt phẳng: cần hiệu chuẩn lại do {reason}")
         if self.plane_h is not None and self.plane_camera_index is None:
             self.plane_camera_index = index
@@ -176,7 +277,7 @@ class MeasurementApp(CaptureWorkflow):
             self.calibration = CameraCalibration(matrix, distortion, (width, height), approximate)
         self.active_camera_index = index
         self.camera_select.configure(state="disabled")
-        self._reset_frame_state()
+        self.clear_target_point()
         self.frame_times.clear()
         self.recent_frames.clear()
         self.target_bbox = None
@@ -198,6 +299,8 @@ class MeasurementApp(CaptureWorkflow):
 
     def stop(self):
         self.running = False
+        self.grid_generation += 1
+        self.clear_target_point()
         if self.frame_job is not None:
             self.root.after_cancel(self.frame_job)
             self.frame_job = None
@@ -209,7 +312,6 @@ class MeasurementApp(CaptureWorkflow):
         self.resolution_select.configure(state="readonly")
         self.camera_select.configure(state="normal")
         self.last_frame = None
-        self._reset_frame_state()
         self.frame_times.clear()
         self.fps_display.set("")
         self.video_label.configure(image="", text="CAMERA ĐÃ DỪNG")
@@ -325,7 +427,8 @@ class MeasurementApp(CaptureWorkflow):
 
     def _select_target(self, detections: list[Detection], shape) -> Detection | None:
         height, width = shape[:2]
-        center = np.array([width / 2.0, height / 2.0])
+        clicked = getattr(self, "target_point", None)
+        center = np.asarray(clicked if clicked is not None else (width / 2.0, height / 2.0))
         margin = int(self.config.get("object_border_margin_px", 8))
         candidates = []
         for detection in detections:
@@ -333,6 +436,9 @@ class MeasurementApp(CaptureWorkflow):
             if x <= margin or y <= margin or x + w >= width - margin or y + h >= height - margin:
                 continue
             if self.marker_corners is not None and self._iou((x, y, w, h), self._bbox(self.marker_corners)) > 0.20:
+                continue
+            if clicked is not None and cv2.pointPolygonTest(
+                    detection.contour, clicked, False) < 0:
                 continue
             area = cv2.contourArea(detection.contour)
             if area <= 0:
@@ -354,7 +460,7 @@ class MeasurementApp(CaptureWorkflow):
     def _automatic_marker(self, frame: np.ndarray):
         corners, _ = self.marker_tracker.detect(frame, int(self.config.get("marker_id", 0)))
         self.marker_corners = corners
-        if corners is None:
+        if corners is None or (self.plane_h is not None and self.plane_source != "ArUco theo từng khung"):
             return
         side_px = np.linalg.norm(corners - np.roll(corners, -1, axis=0), axis=1)
         if float(np.min(side_px)) < float(self.config.get("marker_min_side_px", 55)):
@@ -368,6 +474,8 @@ class MeasurementApp(CaptureWorkflow):
         self.plane_h = marker_homography(corners, marker_size)
         self.plane_image_size = (frame.shape[1], frame.shape[0])
         self.plane_source = "ArUco theo từng khung"
+        self.grid_details = None
+        self.plane_camera_index = self.active_camera_index
         self.calibration_var.set("Mặt phẳng: ArUco đang được nhận dạng")
 
     def lock_aruco_plane(self):
@@ -381,12 +489,7 @@ class MeasurementApp(CaptureWorkflow):
         except (tk.TclError, ValueError):
             messagebox.showwarning("Kích thước ArUco không hợp lệ", "Hãy nhập cạnh ArUco lớn hơn 0 mm.")
             return
-        self.plane_h = marker_homography(self.marker_corners, marker_size)
-        self.plane_source = "ArUco khóa cố định"
-        self._clear_profile_label()
-        self._save_plane()
-        self.calibration_var.set("Mặt phẳng: đã khóa theo ArUco; không di chuyển camera")
-        self._reset_frame_state()
+        self._save_plane(marker_homography(self.marker_corners, marker_size), "ArUco khóa cố định")
 
     def begin_manual_calibration(self):
         if self.last_frame is None:
@@ -399,19 +502,33 @@ class MeasurementApp(CaptureWorkflow):
         except (tk.TclError, ValueError):
             messagebox.showerror("Kích thước không hợp lệ", "Hai cạnh mẫu phải lớn hơn 0 mm.")
             return
+        self.grid_generation += 1
         self.manual_dimensions = dims
         self.manual_points = []
         self.manual_mode = True
         self._reset_frame_state()
-        self.status_var.set("Nhấp 4 góc mẫu theo thứ tự: trên-trái, trên-phải, dưới-phải, dưới-trái")
+        self.status_var.set("Chọn theo thứ tự trên-trái, trên-phải, dưới-phải, dưới-trái. Esc để hủy.")
+
+    def cancel_manual_calibration(self):
+        if self.manual_mode:
+            self.manual_mode = False
+            self.manual_points.clear()
+            self._reset_frame_state()
+            self.notice_until = time.monotonic() + 2
+            self.status_var.set("Đã hủy chọn bốn góc")
 
     def _on_video_click(self, event):
-        if not self.manual_mode or self.last_frame is None:
+        if self.last_frame is None or not self.running:
             return
         ox, oy = self.display_offset
         x, y = (event.x - ox) / self.display_scale, (event.y - oy) / self.display_scale
         height, width = self.last_frame.shape[:2]
         if not (0 <= x < width and 0 <= y < height):
+            return
+        if not self.manual_mode:
+            self.target_point = (float(x), float(y))
+            self.target_display.set("Điểm đã chọn")
+            self._reset_frame_state()
             return
         self.manual_points.append((float(x), float(y)))
         self.status_var.set(f"Đã chọn {len(self.manual_points)}/4 góc")
@@ -420,29 +537,28 @@ class MeasurementApp(CaptureWorkflow):
         src = np.asarray(self.manual_points, dtype=np.float32)
         w_mm, h_mm = self.manual_dimensions
         dst = np.array([[0, 0], [w_mm, 0], [w_mm, h_mm], [0, h_mm]], dtype=np.float32)
-        if abs(cv2.contourArea(src.reshape(-1, 1, 2))) < 500:
+        if not cv2.isContourConvex(src) or abs(cv2.contourArea(src)) < 500:
             self.manual_points = []
             messagebox.showerror("Bốn góc không hợp lệ", "Vùng hiệu chuẩn quá nhỏ hoặc thứ tự góc bị sai.")
             return
-        self.plane_h = cv2.getPerspectiveTransform(src, dst)
-        self.plane_source = f"mẫu {w_mm:g}×{h_mm:g} mm"
         self.manual_mode = False
-        self._clear_profile_label()
-        self._save_plane()
-        self.calibration_var.set(f"Mặt phẳng: {self.plane_source}; không di chuyển camera")
-        self.status_var.set("Hiệu chuẩn xong; đưa vật vào dấu ngắm giữa ảnh")
-        self._reset_frame_state()
+        self.manual_points.clear()
+        if self._save_plane(cv2.getPerspectiveTransform(src, dst), f"mẫu {w_mm:g}×{h_mm:g} mm"):
+            self.status_var.set("Đã hiệu chuẩn. Đặt vật vào dấu ngắm hoặc nhấp vào hộp cần đo.")
 
     def clear_plane(self):
         self.plane_h = None
         self.plane_image_size = None
         self.plane_camera_index = None
         self.plane_source = "chưa hiệu chuẩn"
+        self.grid_details = None
+        self.plane_intrinsic_id = None
+        self.grid_generation += 1
         self.marker_corners = None
         self.manual_points = []
         self.manual_mode = False
         self._clear_profile_label()
-        self._reset_frame_state()
+        self.clear_target_point()
         try:
             (self.project_path / PLANE_FILE.name).unlink(missing_ok=True)
         except OSError as exc:
@@ -450,18 +566,11 @@ class MeasurementApp(CaptureWorkflow):
         self.calibration_var.set("Mặt phẳng: chưa hiệu chuẩn")
         self.result_var.set("CHƯA HIỆU CHUẨN")
 
-    @staticmethod
-    def _rectangularity(contour: np.ndarray, homography: np.ndarray) -> float:
-        metric = transform_points(contour, homography).astype(np.float32)
-        area = abs(float(cv2.contourArea(metric)))
-        rect = cv2.minAreaRect(metric)
-        rect_area = float(rect[1][0] * rect[1][1])
-        return area / rect_area if rect_area > 0 else 0.0
-
     def _annotate(self, frame: np.ndarray) -> np.ndarray:
         canvas = frame.copy()
         self.frame_reason = ""
         self.frame_pending = False
+        self.frame_region = None
         if not self.manual_mode and not self.active_profile:
             self._automatic_marker(frame)
         self._submit_yolo(frame)
@@ -472,7 +581,12 @@ class MeasurementApp(CaptureWorkflow):
         for point in self.manual_points:
             cv2.circle(canvas, tuple(np.round(point).astype(int)), 7, (255, 0, 255), -1)
         height, width = frame.shape[:2]
-        cv2.drawMarker(canvas, (width // 2, height // 2), (255, 255, 255), cv2.MARKER_CROSS, 42, 2)
+        if self.grid_details and self.grid_overlay_var.get():
+            hull = np.asarray(self.grid_details["hull_px"]).round().astype(np.int32)
+            cv2.polylines(canvas, [hull], True, (255, 215, 70), 2, cv2.LINE_AA)
+        aiming = tuple(round(v) for v in self.target_point) if self.target_point else (width // 2, height // 2)
+        color = (40, 230, 255) if self.target_point else (255, 255, 255)
+        cv2.drawMarker(canvas, aiming, color, cv2.MARKER_CROSS, 35, 2)
         if self.manual_mode:
             self._reject_frame(f"Đang chọn góc hiệu chuẩn ({len(self.manual_points)}/4)")
             return canvas
@@ -491,17 +605,21 @@ class MeasurementApp(CaptureWorkflow):
         if detection is None:
             reason = ("YOLO chưa sẵn sàng" if self.detector_var.get() == "YOLO11-seg" and self.yolo_error
                       else "Không tìm thấy vật phù hợp trong khung")
+            if self.target_point and not self.yolo_error:
+                reason = "Chưa tìm thấy đường bao tại điểm đã chọn"
             self._reject_frame(reason)
             return canvas
-        measurement = measure_contour(detection.contour, self.plane_h)
+        threshold = float(self.config.get("minimum_rectangularity", 0.62))
+        measurement, rectangularity, supported_geometry = measure_planar_face(
+            detection.contour, self.plane_h, threshold)
         if measurement is None:
             self._reject_frame("Không xác định được hình chữ nhật bao")
             return canvas
-        rectangularity = self._rectangularity(detection.contour, self.plane_h)
+        self.frame_region = grid_region_status(measurement.box_px, self.grid_details)
         dimensions = np.array([measurement.length_mm, measurement.width_mm], dtype=np.float64)
         accepted_geometry = bool(np.all(np.isfinite(dimensions)) and np.all(dimensions > 3.0)
                                  and np.all(dimensions < float(self.config.get("max_planar_measurement_mm", 1500.0)))
-                                 and rectangularity >= float(self.config.get("minimum_rectangularity", 0.62)))
+                                 and supported_geometry)
         if accepted_geometry:
             self.history.append(dimensions)
         else:
@@ -521,7 +639,7 @@ class MeasurementApp(CaptureWorkflow):
                     cv2.FONT_HERSHEY_SIMPLEX, 0.72, color, 2, cv2.LINE_AA)
         if not accepted_geometry:
             reason = (f"Hình dạng chưa đủ chữ nhật ({rectangularity:.0%})"
-                      if rectangularity < float(self.config.get("minimum_rectangularity", 0.62))
+                      if not supported_geometry
                       else "Kích thước ngoài phạm vi đo")
             self._reject_frame(f"TỪ CHỐI: {reason}")
         elif not stable:
@@ -602,6 +720,7 @@ class MeasurementApp(CaptureWorkflow):
 
     def close(self):
         self.stop()
+        self.grid_executor.shutdown(wait=False, cancel_futures=True)
         self.inference_stop.set()
         self.inference_event.set()
         if self.inference_thread.is_alive():

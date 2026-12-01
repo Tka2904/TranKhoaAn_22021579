@@ -9,7 +9,7 @@ from PIL import Image, ImageTk
 
 from src.measurement_log import (
     RESULT_FIELDS, REVIEW_LABELS, STATUS_LABELS, filter_rows, row_status,
-    session_label, session_summary, write_rows,
+    STAT_FIELDS, session_label, session_statistics, session_summary, write_rows,
 )
 
 ALL = "Tất cả"
@@ -256,6 +256,8 @@ class SessionViews:
             row=9, column=0, columnspan=2, sticky="w", pady=(9, 0))
         self.history_button = ttk.Button(session, text="Xem các lượt của phiên", command=self.show_session)
         self.history_button.grid(row=3, column=0, columnspan=2, sticky="w", pady=(12, 0))
+        ttk.Button(session, text="Bảng thống kê và xuất CSV", command=self.show_statistics).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
         self.refresh_summary()
 
     def show_session(self):
@@ -275,6 +277,64 @@ class SessionViews:
         self.notebook.select(self.history_page)
         self.refresh_history()
         self.filter_session.set(session_label(row))
+
+    def show_statistics(self):
+        session_id = self.app.active_session_id or self.app.last_session_id
+        try:
+            _, rows = self.app.load_measurements()
+        except (OSError, UnicodeError) as exc:
+            messagebox.showerror("Không đọc được lịch sử", str(exc), parent=self.app.root)
+            return
+        if not session_id:
+            session_id = next((row.get("session_id") for row in reversed(rows) if row.get("session_id")), "")
+        summaries = session_statistics(rows, session_id)
+        if not summaries:
+            messagebox.showinfo("Chưa có lượt thử", "Ghi một lượt trong phiên để xem thống kê.",
+                                parent=self.app.root)
+            return
+        dialog = tk.Toplevel(self.app.root)
+        dialog.title("Thống kê phiên thử nghiệm")
+        dialog.transient(self.app.root)
+        dialog.geometry("920x390")
+        info = next(row for row in rows if row.get("session_id") == session_id)
+        ttk.Label(dialog, text=session_label(info), padding=10, font=("Segoe UI", 11, "bold")).pack(anchor="w")
+        frame = ttk.Frame(dialog, padding=(10, 0))
+        frame.pack(fill="both", expand=True)
+        columns = (
+            ("object", "Mã vật", 85), ("mode", "Nhánh đo", 140), ("returned", "Trả số / lượt", 95),
+            ("wrong", "Nhầm vùng", 85), ("n", "Có đối chiếu", 90),
+            ("bias", "Bias D / R", 105), ("mae", "MAE D / R", 105), ("rmse", "RMSE D / R", 105),
+        )
+        table = ttk.Treeview(frame, show="headings", columns=[item[0] for item in columns])
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=table.yview)
+        table.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        table.pack(side="left", fill="both", expand=True)
+        for key, title, width in columns:
+            table.heading(key, text=title)
+            table.column(key, width=width, anchor="center")
+        for row in summaries:
+            errors = []
+            for metric in ("bias", "mae", "rmse"):
+                errors.append(f"{row[f'{metric}_l_mm']:.2f} / {row[f'{metric}_w_mm']:.2f}"
+                              if row["n_errors"] else "—")
+            table.insert("", "end", values=(row["object_code"] or "—", row["detector_mode"] or "—",
+                         f"{row['returned']} / {row['total']}", row["wrong_target"], row["n_errors"], *errors))
+        ttk.Label(dialog, text="Sai số tính bằng mm trên lượt trả số có đối chiếu, kể cả lượt chọn nhầm vùng.",
+                  padding=10, wraplength=850).pack(anchor="w")
+
+        def export_stats():
+            output = filedialog.asksaveasfilename(parent=dialog, defaultextension=".csv",
+                                                  filetypes=[("CSV", "*.csv")],
+                                                  initialfile="thong_ke_phien.csv")
+            if output:
+                try:
+                    write_rows(Path(output), list(STAT_FIELDS), summaries)
+                except OSError as exc:
+                    messagebox.showerror("Không xuất được thống kê", str(exc), parent=dialog)
+
+        ttk.Button(dialog, text="Xuất bảng CSV", command=export_stats,
+                   style="Primary.TButton").pack(anchor="e", padx=10, pady=(0, 10))
 
     def start_session(self):
         if self.app.start_session(self.session_name.get()):

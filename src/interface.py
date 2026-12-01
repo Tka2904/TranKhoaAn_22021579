@@ -1,5 +1,6 @@
 """Presentation layer for the planar measurement application."""
 from pathlib import Path
+import math
 import os
 import tkinter as tk
 from tkinter import messagebox, simpledialog, ttk
@@ -55,8 +56,7 @@ def build_interface(app):
         tk.Label(header, image=app.logo_photo, bg=WHITE).pack(side='left', padx=(0, 22))
     identity = tk.Frame(header, bg=WHITE)
     identity.pack(side='left', fill='x', expand=True)
-    tk.Label(identity, text='ĐỒ ÁN TỐT NGHIỆP', font=('Segoe UI', 9, 'bold'), fg=TEAL, bg=WHITE).pack(anchor='w')
-    title = tk.Label(identity, text='ƯỚC LƯỢNG KÍCH THƯỚC VẬT THỂ BẰNG THỊ GIÁC MÁY', font=('Segoe UI', 16, 'bold'), fg=NAVY, bg=WHITE, anchor='w', justify='left', wraplength=1030)
+    title = tk.Label(identity, text='Ước lượng kích thước vật thể bằng thị giác máy', font=('Segoe UI', 16, 'bold'), fg=NAVY, bg=WHITE, anchor='w', justify='left', wraplength=1030)
     title.pack(anchor='w', fill='x')
     identity.bind('<Configure>', lambda e: title.configure(wraplength=max(500, e.width-10)))
     tk.Label(identity, text='Trần Khoa An   •   MSV: 22021579   •   Lớp: K67-M-AT', font=('Segoe UI', 11), bg=WHITE, fg=NAVY).pack(anchor='w', pady=(3, 0))
@@ -96,6 +96,12 @@ def build_interface(app):
     app.video_label = tk.Label(video_area, text='CAMERA CHƯA KHỞI ĐỘNG\n\nBấm Bắt đầu để mở hình ảnh', bg='#e7edf3', fg=MUTED, anchor='center', font=('Segoe UI', 13))
     app.video_label.grid(row=0, column=0, sticky='nsew')
     app.video_label.bind('<Button-1>', app._on_video_click)
+    app.video_label.bind('<Button-3>', app.clear_target_point)
+    toolbar = tk.Frame(view, bg=WHITE)
+    toolbar.grid(row=2, column=0, sticky='ew', padx=10, pady=(0, 6))
+    tk.Label(toolbar, text='Nhấp vào hộp để chọn vùng đo', bg=WHITE, fg=MUTED).pack(side='left')
+    ttk.Button(toolbar, text='Đo ở tâm ảnh', command=app.clear_target_point).pack(side='right')
+    tk.Label(toolbar, textvariable=app.target_display, bg=WHITE, fg=MUTED).pack(side='right', padx=8)
 
     result = tk.Frame(left, bg=WHITE, padx=14, pady=10, highlightthickness=1, highlightbackground='#d7e0e9')
     result.grid(row=1, column=0, sticky='ew', pady=(10, 0))
@@ -118,7 +124,14 @@ def build_interface(app):
         tk.Label(col, text=label, bg=WHITE, fg=MUTED).pack(anchor='w')
         tk.Label(col, textvariable=var, bg=WHITE, fg=TEAL, font=('Segoe UI', 24, 'bold')).pack(anchor='w')
     tk.Label(nums, textvariable=app.quality_display, bg=WHITE, fg=NAVY, justify='left').pack(side='right', padx=8)
-    tk.Label(result, textvariable=app.result_var, bg=WHITE, fg='#9a4c16', wraplength=740, justify='left', anchor='w').pack(fill='x')
+    app.result_detail_display = tk.StringVar(value=app.result_var.get())
+    app.comparison_display = tk.StringVar()
+    tk.Label(result, textvariable=app.result_detail_display, bg=WHITE, fg='#9a4c16',
+             wraplength=620, justify='left', anchor='w').pack(fill='x')
+    tk.Label(result, textvariable=app.comparison_display, bg=WHITE, fg=NAVY,
+             wraplength=620, justify='left', anchor='w').pack(fill='x')
+    tk.Label(result, textvariable=app.region_display, bg=WHITE, fg='#9a4c16',
+             wraplength=620, justify='left', anchor='w').pack(fill='x')
 
     side = ttk.Frame(main, width=405)
     side.grid(row=0, column=1, sticky='nsew')
@@ -157,7 +170,7 @@ def build_interface(app):
         f=ttk.Frame(parent);f.grid(row=r,column=0,columnspan=2,sticky='ew',pady=(5,2))
         for i,(name,cmd,primary) in enumerate(items):
             ttk.Button(f,text=name,command=cmd,style='Primary.TButton' if primary else 'TButton').pack(side='left',expand=True,fill='x',padx=(0,5 if i<len(items)-1 else 0))
-    f=group('1   Camera và nhận dạng')
+    f=group('Camera và nhận dạng')
     ttk.Label(f,text='Camera').grid(row=0,column=0,sticky='w')
     app.camera_select = ttk.Spinbox(f, from_=0, to=10, textvariable=app.camera_var, width=8)
     app.camera_select.grid(row=0, column=1, sticky='ew', padx=(8, 0))
@@ -184,16 +197,20 @@ def build_interface(app):
     app.detector_var.trace_add('write', update_detector_note)
     update_detector_note()
     ttk.Label(f,textvariable=app.detector_note_var,foreground=TEAL,wraplength=350).grid(row=6,column=0,columnspan=2,sticky='w',pady=(5,2))
-    f=group('2   Hiệu chuẩn mặt phẳng')
-    ttk.Label(f,textvariable=app.calibration_var,foreground=TEAL,wraplength=350).grid(row=0,column=0,columnspan=2,sticky='w',pady=(0,4))
-    ttk.Label(f,text='Mẫu chữ nhật R × C (mm)').grid(row=1,column=0,columnspan=2,sticky='w')
-    pair(f,app.reference_width_var,app.reference_height_var,2)
-    buttons(f,[('Chọn 4 góc',app.begin_manual_calibration,True),('Xóa hiệu chuẩn',app.clear_plane,False)],3)
-    row(f,'Cạnh ArUco (mm)',app.marker_size_var,4)
-    buttons(f,[('Khóa theo ArUco',app.lock_aruco_plane,False)],5)
-    row(f,'Camera–mặt phẳng (cm)',app.distance_cm_var,6)
-    buttons(f,[('Ghi nền trống',app.capture_empty_background,False)],7)
-    f=group('3   Lưu kết quả')
+    f=group('Hiệu chuẩn mặt phẳng')
+    ttk.Label(f,textvariable=app.calibration_var,foreground=TEAL,wraplength=350).grid(
+        row=0,column=0,columnspan=2,sticky='w',pady=(0,4))
+    buttons(f,[('Hiệu chuẩn bằng bàn cờ…', lambda: open_grid_dialog(app), True)],1)
+    ttk.Checkbutton(f, text='Hiện vùng đã phủ bằng bàn cờ', variable=app.grid_overlay_var).grid(
+        row=2, column=0, columnspan=2, sticky='w', pady=(2, 4))
+    ttk.Label(f,text='Mẫu chữ nhật R × C (mm)').grid(row=3,column=0,columnspan=2,sticky='w')
+    pair(f,app.reference_width_var,app.reference_height_var,4)
+    buttons(f,[('Chọn 4 góc',app.begin_manual_calibration,False),('Xóa hiệu chuẩn',app.clear_plane,False)],5)
+    row(f,'Cạnh ArUco (mm)',app.marker_size_var,6)
+    buttons(f,[('Khóa theo ArUco',app.lock_aruco_plane,False)],7)
+    row(f,'Camera–mặt phẳng (cm)',app.distance_cm_var,8)
+    buttons(f,[('Ghi nền trống',app.capture_empty_background,False)],9)
+    f=group('Đối chiếu và lưu kết quả')
     ttk.Label(f, textvariable=app.session_display, foreground=TEAL, wraplength=350).grid(
         row=0, column=0, columnspan=2, sticky='w', pady=(0, 3))
     ttk.Label(f, text='Đối chiếu khi đo thường D × R (mm)').grid(row=1, column=0, columnspan=2, sticky='w')
@@ -204,9 +221,10 @@ def build_interface(app):
         row=4, column=0, columnspan=2, sticky='w', pady=(6, 2))
     ttk.Combobox(f, textvariable=app.session_views.review, state='readonly',
                  values=list(REVIEW_LABELS.values())).grid(row=5, column=0, columnspan=2, sticky='ew')
+    row(f, 'Dung sai mỗi cạnh (mm)', app.tolerance_var, 6)
     ttk.Button(f, text='Thông tin phiên thử nghiệm', command=lambda: notebook.select(experiment)).grid(
-        row=6, column=0, columnspan=2, sticky='ew', pady=(4, 0))
-    build_profiles(app, group('4   Hồ sơ bàn đo'), buttons)
+        row=7, column=0, columnspan=2, sticky='ew', pady=(4, 0))
+    build_profiles(app, group('Hồ sơ bàn đo'), buttons)
     footer=tk.Frame(root,bg=WHITE,padx=12,pady=5)
     footer.pack(side='bottom',fill='x',pady=(8,0),before=notebook)
     tk.Label(footer,textvariable=app.status_var,bg=WHITE,fg=MUTED,anchor='w',wraplength=970).pack(side='left',fill='x',expand=True)
@@ -216,7 +234,11 @@ def build_interface(app):
         if notebook.select() == str(main):
             app.save_sample()
     root.bind('<F8>', capture_key)
-    app.result_var.trace_add('write',lambda *_: refresh_result(app))
+    root.bind('<Escape>', lambda _: app.cancel_manual_calibration() if notebook.select() == str(main) else None)
+    for variable in (app.result_var, app.true_length_var, app.true_width_var, app.tolerance_var,
+                     *app.session_views.inputs.values(), app.session_display):
+        variable.trace_add('write', lambda *_: refresh_result(app))
+    refresh_result(app)
     bind_wheel(right)
 
 
@@ -267,15 +289,80 @@ def build_profiles(app, panel, buttons):
     refresh_profiles()
 
 
+class GridDialog(simpledialog.Dialog):
+    def body(self, main):
+        ttk.Label(main, text="Đặt bàn cờ phẳng, cùng cao độ với mặt cần đo.",
+                  wraplength=360).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+        ttk.Label(main, text="Đếm các giao điểm bên trong bàn cờ và đo cạnh ô đã in.",
+                  wraplength=360).grid(row=1, column=0, columnspan=2, sticky="w", pady=(0, 6))
+        self.entries = []
+        for row, (label, default) in enumerate(
+                (("Góc trong theo chiều ngang", "6"), ("Góc trong theo chiều dọc", "6"),
+                 ("Cạnh ô (mm)", "25")), 2):
+            ttk.Label(main, text=label).grid(row=row, column=0, sticky="w")
+            entry = ttk.Entry(main, width=10)
+            entry.insert(0, default)
+            entry.grid(row=row, column=1, padx=(8, 0), pady=3)
+            self.entries.append(entry)
+        return self.entries[0]
+
+    def validate(self):
+        try:
+            columns, rows = (int(entry.get()) for entry in self.entries[:2])
+            square = float(self.entries[2].get().replace(",", "."))
+            if not (3 <= columns <= 20 and 3 <= rows <= 20 and math.isfinite(square) and square > 0):
+                raise ValueError
+        except ValueError:
+            messagebox.showwarning("Thông số bàn cờ", "Nhập 3–20 góc trong mỗi chiều và cạnh ô dương.",
+                                   parent=self)
+            return False
+        self.result = columns, rows, square
+        return True
+
+    def buttonbox(self):
+        box = ttk.Frame(self, padding=8)
+        ttk.Button(box, text="Tính hiệu chuẩn", command=self.ok, style="Primary.TButton").pack(side="left", padx=4)
+        ttk.Button(box, text="Hủy", command=self.cancel).pack(side="left", padx=4)
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+        box.pack()
+
+
+def open_grid_dialog(app):
+    if not app.running or app.last_frame is None:
+        messagebox.showinfo("Hiệu chuẩn bàn cờ", "Mở camera và đặt bàn cờ trong ảnh.", parent=app.root)
+        return
+    dialog = GridDialog(app.root, title="Hiệu chuẩn mặt phẳng bằng bàn cờ")
+    if dialog.result is not None:
+        app.begin_grid_calibration(*dialog.result)
+
+
 def refresh_result(app):
-    result=app.last_result
-    if result:
-        app.length_display.set(f"{result['length_mm']:.1f} mm")
-        app.width_display.set(f"{result['width_mm']:.1f} mm")
-        app.quality_display.set(f"Ổn định: {max(0.,1.-result['stability_cv']):.1%}\nHình học: {result['rectangularity']:.0%}")
-    else:
-        app.length_display.set('— mm');app.width_display.set('— mm')
-        app.quality_display.set('Ổn định: —\nHình học: —')
+    result = app.last_result
+    app.result_detail_display.set("" if result else app.result_var.get())
+    app.region_display.set("Khung đo vượt vùng đã phủ bằng bàn cờ" if app.frame_region is False else "")
+    app.comparison_display.set("")
+    if result is None:
+        app.length_display.set('— mm')
+        app.width_display.set('— mm')
+        app.quality_display.set('Ổn định: —\\nHình học: —')
+        return
+    app.length_display.set(f"{result['length_mm']:.1f} mm")
+    app.width_display.set(f"{result['width_mm']:.1f} mm")
+    app.quality_display.set(f"Ổn định: {max(0., 1.-result['stability_cv']):.1%}\\n"
+                            f"Hình học: {result['rectangularity']:.0%}")
+    try:
+        trial = app.session_views.next_trial() if app.active_session_id else None
+        reference = app._reference_sizes(trial)
+        tolerance = app._tolerance_mm()
+        if reference is None or tolerance is None:
+            return
+    except (ValueError, tk.TclError):
+        return
+    delta_l = result["length_mm"] - reference[0]
+    delta_w = result["width_mm"] - reference[1]
+    verdict = "Trong dung sai" if max(abs(delta_l), abs(delta_w)) <= tolerance else "Vượt dung sai"
+    app.comparison_display.set(f"{verdict} · Δ dài {delta_l:+.2f} mm · Δ rộng {delta_w:+.2f} mm")
 
 
 def open_images(app):

@@ -60,7 +60,10 @@ def measure_contour(contour: np.ndarray, homography: np.ndarray) -> Measurement 
     if contour is None or len(contour) < 3:
         return None
     metric_points = transform_points(contour, homography)
-    rect_mm = cv2.minAreaRect(metric_points.astype(np.float32))
+    return _measurement_from_rectangle(cv2.minAreaRect(metric_points), homography)
+
+
+def _measurement_from_rectangle(rect_mm, homography: np.ndarray) -> Measurement | None:
     (_, _), (side_a, side_b), _ = rect_mm
     if side_a <= 0 or side_b <= 0:
         return None
@@ -69,6 +72,53 @@ def measure_contour(contour: np.ndarray, homography: np.ndarray) -> Measurement 
     box_px = transform_points(box_mm, np.linalg.inv(homography))
     center = tuple(np.mean(box_px, axis=0).round().astype(int))
     return Measurement(length_mm, width_mm, (int(center[0]), int(center[1])), np.round(box_px).astype(np.int32))
+
+
+def measure_planar_face(
+    contour: np.ndarray,
+    homography: np.ndarray,
+    minimum_rectangularity: float,
+) -> tuple[Measurement | None, float, bool]:
+    """Recover a rough outline only when all four rectangle edges have support."""
+    if contour is None or len(contour) < 3:
+        return None, 0.0, False
+    metric = transform_points(contour, homography)
+    rect_mm = cv2.minAreaRect(metric)
+    measurement = _measurement_from_rectangle(rect_mm, homography)
+    if measurement is None:
+        return None, 0.0, False
+    area = abs(float(cv2.contourArea(metric)))
+    rectangularity = area / (measurement.length_mm * measurement.width_mm)
+    if rectangularity >= minimum_rectangularity:
+        return measurement, rectangularity, True
+    # Four supported edges can still enclose an outline with missing corner pixels.
+    # Sample along segments so sparse straight contours and dense masks agree.
+    if rectangularity < 0.60:
+        return measurement, rectangularity, False
+    metric_box = cv2.boxPoints(rect_mm)
+    starts = metric
+    vectors = np.roll(metric, -1, axis=0) - metric
+    lengths = np.linalg.norm(vectors, axis=1)
+    tolerance = min(4.0, max(1.0, 0.035 * measurement.width_mm))
+    for first, second in zip(metric_box, np.roll(metric_box, -1, axis=0), strict=True):
+        edge = second - first
+        edge_length = np.linalg.norm(edge)
+        along = edge / edge_length
+        across = np.array([-along[1], along[0]])
+        locations = (starts - first) @ along
+        offsets = (starts - first) @ across
+        ends = locations + vectors @ along
+        end_offsets = offsets + vectors @ across
+        aligned = ((lengths > 0)
+                   & (np.abs(vectors @ across) <= 0.27 * lengths)
+                   & (np.abs(offsets) <= tolerance) & (np.abs(end_offsets) <= tolerance))
+        lo = np.clip(np.minimum(locations, ends)[aligned], 0, edge_length)
+        hi = np.clip(np.maximum(locations, ends)[aligned], 0, edge_length)
+        bins = np.linspace(0, edge_length, 40, endpoint=False) + edge_length / 80
+        covered = (lo[:, None] <= bins) & (bins <= hi[:, None])
+        if np.count_nonzero(covered.any(axis=0)) < 22:
+            return measurement, rectangularity, False
+    return measurement, rectangularity, True
 
 
 def default_camera_calibration(width: int, height: int, horizontal_fov_deg: float = 68.0) -> CameraCalibration:

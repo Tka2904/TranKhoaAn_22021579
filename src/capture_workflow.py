@@ -22,6 +22,7 @@ class CaptureWorkflow:
     def _init_workflow(self, root):
         self.raw_frame = None
         self.frame_reason = ""
+        self.frame_region = None
         self.frame_pending = False
         self.frame_timestamp = ""
         self.frame_times = deque(maxlen=60)
@@ -47,6 +48,7 @@ class CaptureWorkflow:
         self.raw_frame = None
         self.last_annotated = None
         self.last_result = None
+        self.frame_region = None
         self.result_var.set("Đang chờ khung hình mới" if self.running else "Chưa có kết quả")
 
     def _reject_frame(self, reason):
@@ -105,8 +107,17 @@ class CaptureWorkflow:
             raise ValueError("Kích thước đối chiếu cần là hai số dương.")
         return sorted(values, reverse=True)
 
+    def _tolerance_mm(self):
+        try:
+            value = float(self.tolerance_var.get().replace(",", "."))
+            return value if np.isfinite(value) and value > 0 else None
+        except ValueError:
+            return None
+
     def _calibration_details(self):
         result = {"homography": self.plane_h.tolist() if self.plane_h is not None else None}
+        if self.grid_details is not None:
+            result["grid"] = self.grid_details
         if self.calibration is not None:
             result["camera_matrix"] = self.calibration.camera_matrix.tolist()
             result["distortion"] = self.calibration.distortion.tolist()
@@ -161,12 +172,15 @@ class CaptureWorkflow:
 
         result = dict(self.last_result or {})
         if reference:
+            tolerance = self._tolerance_mm()
             length, width = reference
-            result.update(true_length_mm=length, true_width_mm=width)
+            result.update(true_length_mm=length, true_width_mm=width, tolerance_mm=tolerance)
             if self.last_result is not None:
                 error_l = abs(result["length_mm"] - length)
                 error_w = abs(result["width_mm"] - width)
                 result.update(abs_error_length_mm=error_l, abs_error_width_mm=error_w,
+                              within_tolerance=(max(error_l, error_w) <= tolerance
+                                                if tolerance is not None else None),
                               ape_length_pct=error_l / length * 100, ape_width_pct=error_w / width * 100)
         captured_at = datetime.now()
         sample_id = f"measurement_{captured_at:%Y%m%d_%H%M%S_%f}"
@@ -188,6 +202,9 @@ class CaptureWorkflow:
             distance_cm=self._optional_distance(), profile_name=self.active_profile,
             calibration=json.dumps(self._calibration_details(), separators=(",", ":")),
             frame_ms=round(self.frame_ms, 2), fps=self._update_fps(),
+            target_x_px=round(self.target_point[0], 1) if self.target_point else None,
+            target_y_px=round(self.target_point[1], 1) if self.target_point else None,
+            within_grid=self.frame_region,
         )
         try:
             raw_output.parent.mkdir(parents=True, exist_ok=True)
@@ -218,7 +235,7 @@ class CaptureWorkflow:
     def save_bench_profile(self, name):
         if (not self.running or self.manual_mode or self.plane_h is None
                 or self.plane_source == "ArUco theo từng khung"):
-            raise ValueError("Mở camera và hiệu chuẩn bằng mẫu 4 góc hoặc khóa ArUco trước.")
+            raise ValueError("Mở camera và hiệu chuẩn bằng bàn cờ, mẫu 4 góc hoặc khóa ArUco trước.")
         background = self.background_detector.background
         if background is not None and background.shape[:2] != self.last_frame.shape[:2]:
             background = None
@@ -249,6 +266,9 @@ class CaptureWorkflow:
         self.distance_cm_var.set(setup["distance_cm"] or 0)
         self.plane_h = np.asarray(setup["homography"], dtype=np.float64)
         self.plane_source = setup["source"]
+        self.grid_details = setup.get("grid")
+        self.plane_intrinsic_id = None
+        self.grid_generation += 1
         self.plane_image_size = tuple(setup["image_size"])
         self.plane_camera_index = setup["camera_index"]
         self.background_detector.set_background(background)
@@ -257,7 +277,7 @@ class CaptureWorkflow:
         self.profile_intrinsics = (np.asarray(setup["camera_matrix"]), np.asarray(setup["distortion"]),
                                    bool(setup["approximate"]))
         self.profile_display.set(name)
-        self.calibration_var.set(f"Mặt phẳng: {self.plane_source} · {name}")
+        self.calibration_var.set(self.plane_label(name))
         self.status_var.set("Đã áp dụng hồ sơ. Kiểm tra camera giữ nguyên vị trí trước khi bắt đầu.")
 
     def camera_moved(self):
